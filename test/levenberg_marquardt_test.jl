@@ -879,6 +879,59 @@ end
         @test_throws ErrorException levenberg_marquardt(x -> x .- 1, [0.0]; reuse_jac=true,
                                                         trial_jac=true)
     end
+
+    @testset "kept Jacobians may end the iteration (final_jac=false)" begin
+        # Linear least squares: the first Jacobian is exact, and with final_jac=false it ends the
+        # iteration too (with final_jac=true one more is computed before convergence)
+        rng = MersenneTwister(1)
+        A = randn(rng, 6, 3)
+        b = randn(rng, 6)
+        val!, val_and_jac!, n = counted(x -> A * x .- b, x -> A)
+        out = levenberg_marquardt!(val!, val_and_jac!, zeros(6), zeros(6, 3), zeros(3);
+                                   reuse_jac=true, final_jac=false, damping=1e-12)
+        @test out.retcode == RETCODE_SUCCESS
+        @test out.u ≈ A \ b atol = 1e-6
+        @test n[] == 1
+    end
+end
+
+@testset "Initial residual and Jacobian (initial)" begin
+    g(x) = [x[1] + 0.1 * x[2]^2 - 1, x[2] + 0.1 * x[1]^2 - 2]
+    jg(x) = [1.0 0.2*x[2]; 0.2*x[1] 1.0]
+    x0 = [0.3, -0.2]
+    # The residual and Jacobian at the start: the same iterates, one Jacobian less
+    for reuse in (false, true)
+        val!, val_and_jac!, n = counted(g, jg)
+        base = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), copy(x0);
+                                    reuse_jac=reuse, abstol=1e-12)
+        nbase = n[]
+        val!, val_and_jac!, n = counted(g, jg)
+        out = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), copy(x0);
+                                   reuse_jac=reuse, abstol=1e-12, initial=(g(x0), jg(x0)))
+        @test out.u == base.u && out.iters == base.iters
+        @test n[] == nbase - 1
+    end
+    # The Jacobian of another point (e.g. the end of an earlier solve) is a kept one
+    val!, val_and_jac!, n = counted(g, jg)
+    out = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), copy(x0);
+                               reuse_jac=true, abstol=1e-12, initial=(g(x0), jg([1.0, 2.0])),
+                               initial_fresh=false)
+    @test out.retcode == RETCODE_SUCCESS
+    @test norm(g(out.u)) < 1e-10
+    @test_throws ErrorException levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2),
+                                                     copy(x0); initial=(g(x0), jg([1.0, 2.0])),
+                                                     initial_fresh=false)
+    # Batched (sparse Jacobian): the initial evaluation of a run without iterations
+    rng = MersenneTwister(5)
+    B = 5
+    s = 0.5 .+ 2.5 .* rand(rng, B)
+    for bd in (1, 2)
+        X0 = ros_start(rng, B, bd)
+        sol0 = solve_ros(bd, X0, s; maxiter=0)
+        base = solve_ros(bd, X0, s)
+        out = solve_ros(bd, X0, s; initial=(copy(sol0.f), copy(sol0.jac)))
+        @test out.u == base.u && out.iters == base.iters
+    end
 end
 
 end # @testset "levenberg_marquardt"

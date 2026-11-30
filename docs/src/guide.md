@@ -134,4 +134,14 @@ sol = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), [-1.2, 1.0
 # 39 evaluations of val! and 16 of val_and_jac!, the same solution to the tolerances
 ```
 
-`lower`, `upper`, `maxstep`, `trial_jac` and `reuse_jac` work with and without `batchdim`.
+With `reuse_jac`, convergence is only declared with the Jacobian of the current point;
+`final_jac=false` lets a kept Jacobian declare it too, which saves the last Jacobian (the result is
+then the stationary point according to the kept one).
+
+When the residual and the Jacobian at the starting point are already known, `initial=(y0, jac0)`
+skips their first evaluation (also for `newton!`). With `initial_fresh=false`, `jac0` may be the
+Jacobian of another point, for example the last one of a solve of a slightly different problem:
+it is then treated as a kept Jacobian (this needs `reuse_jac`).
+
+`lower`, `upper`, `maxstep`, `trial_jac`, `reuse_jac` and `initial` work with and without
+`batchdim`.

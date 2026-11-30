@@ -2,7 +2,7 @@
     levenberg_marquardt(f, x, contexts...; reltol, abstol, gradtol, maxiter, autodiff, prep,
                         batchdim, solver, verbose, damping, damping_min, damping_max,
                         accept_ratio, diagmin, diagmax, lower, upper, maxstep, trial_jac,
-                        reuse_jac, reuse_ratio)
+                        reuse_jac, reuse_ratio, final_jac, initial, initial_fresh)
 
 Minimizes `‖f(x, contexts...)‖²` (finds roots of `f(x, contexts...) = 0` when a root exists)
 using the Levenberg–Marquardt method. Unlike [`newton`](@ref), the residual may have a
@@ -72,6 +72,16 @@ solver.
   the current point. A pass that only computes the Jacobian counts as an iteration. Use it when
   the Jacobian costs several residuals. Cannot be combined with `trial_jac`. Default `false`.
 - `reuse_ratio`: The gain ratio below which a kept Jacobian is computed anew; default `0.9`.
+- `final_jac`: With `reuse_jac`: if `true` (default), convergence is only declared with the
+  Jacobian of the current point (see `reuse_jac`). If `false`, a kept Jacobian may declare it
+  too (by `gradtol` or a small step), which saves the last Jacobian; the result is then the
+  stationary point according to that Jacobian.
+- `initial`: `(y0, jac0)`, the residual and a Jacobian at the initial `x`, when they are already
+  known: the first evaluation is skipped; default `nothing`. `jac0` has the shape of the
+  Jacobian (with `batchdim`, the same sparsity pattern).
+- `initial_fresh`: `false` if `jac0` of `initial` is not the Jacobian of the initial `x` but of
+  another point (e.g. the last one of an earlier solve of a slightly different problem): it is
+  then treated as a kept Jacobian, which needs `reuse_jac`. Default `true`.
 
 # Returns
 A `NamedTuple` with fields:
@@ -112,6 +122,9 @@ function levenberg_marquardt(
   trial_jac=false,
   reuse_jac=false,
   reuse_ratio=0.9,
+  final_jac=true,
+  initial=nothing,
+  initial_fresh=true,
 )
     fc = DI.fix_tail(f, map(DI.unwrap, contexts)...)
     y = fc(x)
@@ -129,7 +142,7 @@ function levenberg_marquardt(
     return levenberg_marquardt!(f!, y, copy(x), contexts...;
       reltol, abstol, gradtol, maxiter, autodiff, prep, batchdim, solver, verbose,
       damping, damping_min, damping_max, accept_ratio, diagmin, diagmax,
-      lower, upper, maxstep, trial_jac, reuse_jac, reuse_ratio)
+      lower, upper, maxstep, trial_jac, reuse_jac, reuse_ratio, final_jac, initial, initial_fresh)
 end
 
 """
@@ -182,6 +195,9 @@ function levenberg_marquardt!(
   trial_jac=false,
   reuse_jac=false,
   reuse_ratio=0.9,
+  final_jac=true,
+  initial=nothing,
+  initial_fresh=true,
 ) where {Y,X,T}
   if !isnothing(batchdim) && !(autodiff isa AutoBatch)
     autodiff = AutoBatch(autodiff; batchdim=batchdim)
@@ -206,7 +222,7 @@ function levenberg_marquardt!(
     return levenberg_marquardt!(val!, val_and_jac!, y, jac, x, contexts...;
       reltol, abstol, gradtol, maxiter, batchdim, solver, dx, verbose,
       damping, damping_min, damping_max, accept_ratio, diagmin, diagmax,
-      lower, upper, maxstep, trial_jac, reuse_jac, reuse_ratio)
+      lower, upper, maxstep, trial_jac, reuse_jac, reuse_ratio, final_jac, initial, initial_fresh)
   end
 end
 
@@ -278,8 +294,8 @@ Sparse Jacobians are only supported together with `batchdim`.
 # Returns
 Same `NamedTuple` as [`levenberg_marquardt`](@ref).
 """
-# (not specialized on the functions, contexts and bounds, which are only passed on or copied:
-# compiling this loop takes seconds, and it would be compiled again for every function)
+# (not specialized on the functions, contexts, bounds and initial values, which are only passed on
+# or copied: compiling this loop takes seconds, and it would be compiled again for every function)
 function levenberg_marquardt!(
   @nospecialize(val!::Function),
   @nospecialize(val_and_jac!::Function),
@@ -309,6 +325,9 @@ function levenberg_marquardt!(
   trial_jac=false,
   reuse_jac=false,
   reuse_ratio=0.9,
+  final_jac=true,
+  @nospecialize(initial=nothing),
+  initial_fresh=true,
 ) where {T}
   # ── Setup ────────────────────────────────────────────────────────────────────────────────
   if !isnothing(batchdim) && !(batchdim in (1, 2))
@@ -317,6 +336,9 @@ function levenberg_marquardt!(
   batched = !isnothing(batchdim)
   if reuse_jac && trial_jac
     error("levenberg_marquardt: `reuse_jac` and `trial_jac` cannot be combined.")
+  end
+  if !isnothing(initial) && !initial_fresh && !reuse_jac
+    error("levenberg_marquardt: an initial Jacobian of another point (`initial_fresh=false`) needs `reuse_jac`.")
   end
   if !batched && jac isa SparseArrays.AbstractSparseMatrix
     error("levenberg_marquardt: a sparse Jacobian is only supported together with `batchdim`.")
@@ -394,7 +416,7 @@ function levenberg_marquardt!(
   # The Jacobian is that of the current x (always, unless reuse_jac), was so before the step, and
   # is to be computed anew at x (reuse_jac)
   fresh = similar(x, Bool, lane_shape)
-  fill!(fresh, true)
+  fill!(fresh, isnothing(initial) || initial_fresh)
   wasfresh = similar(x, Bool, lane_shape)
   needj = similar(x, Bool, lane_shape)
   fill!(needj, false)
@@ -431,7 +453,7 @@ function levenberg_marquardt!(
 
   # ── Levenberg–Marquardt ──────────────────────────────────────────────────────────────────
   dx .= 0
-  val_and_jac!(y, jac, x, contexts...)
+  initial_evaluation!(val_and_jac!, y, jac, x, initial, contexts...)
   # maxiter+1 passes: the last one only performs the convergence checks
   for iter in 1:(maxiter + 1)
     # ── 1. Gradient, damping scale and convergence checks at the current point ─────────────
@@ -456,7 +478,7 @@ function levenberg_marquardt!(
     active = iters .== -1
     # (the gradient of a kept Jacobian is not the gradient here: hold such a problem, step 4 then
     # computes its Jacobian anew)
-    conv = @. active & finite & ((cost < abstol2) | (grad_ok & fresh))
+    conv = @. active & finite & ((cost < abstol2) | (grad_ok & (fresh | !final_jac)))
     hold = @. active & finite & grad_ok & !conv
     fail = @. active & !finite
     @. retcode = ifelse(fail, RETCODE_FAILURE, ifelse(conv, RETCODE_SUCCESS, retcode))
@@ -583,8 +605,8 @@ function levenberg_marquardt!(
     dxn = sum(abs2, dx2; dims=od)
     xn = sum(abs2, x2; dims=od)
     small = @. active & trial_ok & !rollback & (dxn <= (reltol * (sqrt(xn) + reltol))^2)
-    @. needj = needj | (small & !wasfresh)            # (a small step with a kept Jacobian)
-    @. small = small & wasfresh
+    @. needj = needj | (small & !wasfresh & final_jac) # (a small step with a kept Jacobian)
+    @. small = small & (wasfresh | !final_jac)
     stalled = @. atmax & !small
     @. retcode = ifelse(small, RETCODE_SUCCESS, ifelse(stalled, RETCODE_FAILURE, retcode))
     @. iters = ifelse(small | stalled, iter, iters)
