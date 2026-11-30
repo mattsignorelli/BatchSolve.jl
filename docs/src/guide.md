@@ -124,4 +124,24 @@ sol = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), [-1.2, 1.0
 # no evaluation of val! and 33 of val_and_jac!, the same solution
 ```
 
-`lower`, `upper`, `maxstep` and `trial_jac` work with and without `batchdim`.
+When the Jacobian costs several residuals, `reuse_jac=true` keeps it for the next steps: a trial
+point is evaluated with `val!` only, and the Jacobian is computed anew where a step achieved less
+than `reuse_ratio` (default `0.9`) of the reduction of `‖f‖²` it predicted, or was rejected.
+Convergence is only declared with the Jacobian of the current point:
+
+```julia
+sol = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), [-1.2, 1.0]; reuse_jac=true)
+# 39 evaluations of val! and 16 of val_and_jac!, the same solution to the tolerances
+```
+
+With `reuse_jac`, convergence is only declared with the Jacobian of the current point;
+`final_jac=false` lets a kept Jacobian declare it too, which saves the last Jacobian (the result is
+then the stationary point according to the kept one).
+
+When the residual and the Jacobian at the starting point are already known, `initial=(y0, jac0)`
+skips their first evaluation (also for `newton!`). With `initial_fresh=false`, `jac0` may be the
+Jacobian of another point, for example the last one of a solve of a slightly different problem:
+it is then treated as a kept Jacobian (this needs `reuse_jac`).
+
+`lower`, `upper`, `maxstep`, `trial_jac`, `reuse_jac` and `initial` work with and without
+`batchdim`.

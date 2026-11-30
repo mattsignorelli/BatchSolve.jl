@@ -664,3 +664,33 @@ end
     sol2 = newton!(f2!, y2, x2; batchdim=1)
     @test sol1.u ≈ sol2.u[invperm(perm)]
 end
+@testset "Initial residual and Jacobian (initial)" begin
+    # Given the residual and the Jacobian at the start, newton! skips their evaluation and
+    # takes the same steps
+    f!(y, x) = (y .= [x[1]^2 + x[2] - 3, x[1] - x[2]^2 + 1]; y)
+    njac = Ref(0)
+    vj!(y, J, x) = (njac[] += 1; f!(y, x); J .= [2x[1] 1.0; 1.0 -2x[2]]; nothing)
+    x0 = [1.5, 0.5]
+    y0, J0 = zeros(2), zeros(2, 2)
+    vj!(y0, J0, x0)
+    njac[] = 0
+    base = newton!(vj!, zeros(2), zeros(2, 2), copy(x0))
+    nbase = njac[]
+    njac[] = 0
+    out = newton!(vj!, zeros(2), zeros(2, 2), copy(x0); initial=(y0, J0))
+    @test out.u == base.u && out.f == base.f && out.iters == base.iters
+    @test njac[] == nbase - 1
+    # The automatic-differentiation form, unbatched and batched (sparse Jacobian): the initial
+    # evaluation of a run without iterations, then the same iterates
+    sol0 = newton!(f!, zeros(2), copy(x0); maxiter=0)
+    base = newton!(f!, zeros(2), copy(x0))
+    out = newton!(f!, zeros(2), copy(x0); initial=(copy(sol0.f), copy(sol0.jac)))
+    @test out.u == base.u && out.iters == base.iters
+    p = collect(range(1.0, 4.0; length=6))
+    g!(y, x) = (y .= x.^2 .- p; y)
+    xb = fill(1.0, 6)
+    sol0 = newton!(g!, zeros(6), copy(xb); batchdim=1, maxiter=0)
+    base = newton!(g!, zeros(6), copy(xb); batchdim=1)
+    out = newton!(g!, zeros(6), copy(xb); batchdim=1, initial=(copy(sol0.f), copy(sol0.jac)))
+    @test out.u == base.u && out.iters == base.iters && all(out.retcode .== RETCODE_SUCCESS)
+end

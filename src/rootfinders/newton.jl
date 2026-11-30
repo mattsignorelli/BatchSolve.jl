@@ -59,8 +59,25 @@ function newton(
     return newton!(f!, y, copy(x), contexts...; reltol, abstol, maxiter, autodiff, prep, batchdim, solver, verbose)
 end
 
+# The residual and Jacobian at the starting point, if given (`initial = (y0, jac0)`), else
+# evaluated. A sparse (batched) Jacobian takes the nonzeros of one with the same pattern
+function initial_evaluation!(val_and_jac!, y, jac, x, initial, contexts...)
+  if isnothing(initial)
+    val_and_jac!(y, jac, x, contexts...)
+  else
+    y0, jac0 = initial
+    copyto!(y, y0)
+    if jac isa SparseArrays.AbstractSparseMatrix
+      copyto!(nonzeros(jac), nonzeros(jac0))
+    else
+      copyto!(jac, jac0)
+    end
+  end
+  return nothing
+end
+
 """
-    newton!(f!, y, x, contexts...; reltol, abstol, maxiter, autodiff, prep, batchdim, solver, verbose, dx)
+    newton!(f!, y, x, contexts...; reltol, abstol, maxiter, autodiff, prep, batchdim, solver, verbose, dx, initial)
 
 In-place Newton root-finder for `f!(y, x, contexts...) = 0`. Prepares the AD Jacobian
 backend, allocates the Jacobian matrix, then delegates to the three-argument
@@ -84,6 +101,9 @@ backend, allocates the Jacobian matrix, then delegates to the three-argument
 - `solver`: Linear solver callable; defaults to `make_linear_solver(device, y, x, batchdim)`.
 - `verbose`: Print iteration table (iteration, ‖y‖, ‖dx‖) when `true`; default `false`.
 - `dx`: Pre-allocated Newton step buffer; default `zero.(x)`.
+- `initial`: `(y0, jac0)`, the residual and its Jacobian at the initial `x`, when they are
+  already known (e.g. from a check made before): the first evaluation is skipped; default
+  `nothing`. `jac0` has the shape of the Jacobian (with `batchdim`, the same sparsity pattern).
 
 # Returns
 A `NamedTuple` with fields:
@@ -108,6 +128,7 @@ function newton!(
   solver::T=make_linear_solver(KA.get_backend(x), y, x, batchdim), # We do specialize on the solver tho
   verbose=false,
   dx=zero.(x), # Temporary
+  initial=nothing,
 ) where {Y,X,T}
   if !isnothing(batchdim) && !(autodiff isa AutoBatch)
     autodiff = AutoBatch(autodiff; batchdim=batchdim)
@@ -127,12 +148,12 @@ function newton!(
   end
   let _f! = f!, _prep = prep, _backend = autodiff
     val_and_jac!(_y, _jac, _x, _contexts...) = DI.value_and_jacobian!(_f!, _y, _jac, _prep, _backend, _x, _contexts...)
-    return newton!(val_and_jac!, y, jac, x, contexts...; reltol, abstol, maxiter, batchdim, solver, dx, verbose)
+    return newton!(val_and_jac!, y, jac, x, contexts...; reltol, abstol, maxiter, batchdim, solver, dx, verbose, initial)
   end
 end
 
 """
-    newton!(val_and_jac!, y, jac, x, contexts...; reltol, abstol, maxiter, batchdim, iters, retcode, solver, verbose, dx)
+    newton!(val_and_jac!, y, jac, x, contexts...; reltol, abstol, maxiter, batchdim, iters, retcode, solver, verbose, dx, initial)
 
 Core Newton iteration loop. Accepts a combined value-and-Jacobian callable and runs the
 Newton update `x = x − inv(J)*f(x)` until convergence or `maxiter` is reached.
@@ -160,6 +181,8 @@ Supports both scalar (unbatched) and batched operation.
   `make_linear_solver(device, y, x, batchdim)`.
 - `verbose`: Print per-iteration `(iter, ‖y‖, ‖dx‖)` table; default `false`.
 - `dx`: Pre-allocated Newton step buffer; default `zero.(x)`.
+- `initial`: `(y0, jac0)`, the residual and Jacobian at the initial `x`: the first call of
+  `val_and_jac!` is skipped; default `nothing`.
 
 ## Convergence criteria (non-batched)
 An iteration is considered converged when either:
@@ -193,6 +216,7 @@ function newton!(
   solver::T=make_linear_solver(KA.get_backend(x), y, x, batchdim), 
   verbose=false,
   dx=zero.(x),
+  initial=nothing,
 ) where {T}
   # Setup:
   out = (; u=x, f=y, jac=jac)
@@ -212,7 +236,7 @@ function newton!(
       println("Iteration   norm(y)          norm(dx)")
       println("-" ^ 45)
     end
-    val_and_jac!(y, jac, x, contexts...)
+    initial_evaluation!(val_and_jac!, y, jac, x, initial, contexts...)
     for iter in 1:maxiter
       solver(dx, jac, -y)
       if verbose
@@ -251,7 +275,7 @@ function newton!(
       println("Iteration   norm(y)          norm(dx)")
       println("-" ^ 45)
     end
-    val_and_jac!(y, jac, x, contexts...)
+    initial_evaluation!(val_and_jac!, y, jac, x, initial, contexts...)
     for iter in 1:maxiter
       solver(dx, jac, -y)
       if verbose
