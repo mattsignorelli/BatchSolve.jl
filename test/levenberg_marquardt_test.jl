@@ -93,6 +93,7 @@ TrialLog() = TrialLog(Vector{Float64}[], Int[], 0, 0, 0)
 - `:res_forever` residual of element `bad` is NaN at every trial point
 - `:jac`         Jacobian of element `bad` is NaN at the first `K` *new* points reached by an accepted step
 - `:jac0`        Jacobian of element `bad` is always NaN (including at the initial point)
+- `:res_once`    residual of element `bad` is NaN at the `K`-th trial point only
 """
 function run_instrumented(bd, x0v, cv; mode=:none, K=3, bad=2, kwargs...)
     B = length(x0v)
@@ -109,7 +110,8 @@ function run_instrumented(bd, x0v, cv; mode=:none, K=3, bad=2, kwargs...)
         push!(lg.trials, vec(copy(xo)))
         push!(lg.njac_at_trial, lg.njac)
         yo .= xo .- cc
-        if mode == :res_forever || (mode in (:res, :resinf) && lg.ntrial <= K)
+        if mode == :res_forever || (mode in (:res, :resinf) && lg.ntrial <= K) ||
+           (mode == :res_once && lg.ntrial == K)
             yo[bad] = mode == :resinf ? Inf : NaN
         end
         return nothing
@@ -750,6 +752,132 @@ end
         free = levenberg_marquardt(ros_vec, [-1.2, 1.0], Constant(1.0); maxiter=300)
         wide = levenberg_marquardt(ros_vec, [-1.2, 1.0], Constant(1.0); maxiter=300, maxstep=100.0)
         @test wide.u ≈ free.u atol = 1e-8
+    end
+end
+
+# ── Jacobian kept between steps ──────────────────────────────────────────────────────────────
+"Residual and residual-with-Jacobian of `f` (with Jacobian `jf`), counting the Jacobians."
+function counted(f, jf)
+    n = Ref(0)
+    val!(y, x) = (y .= f(x); nothing)
+    val_and_jac!(y, J, x) = (n[] += 1; y .= f(x); J .= jf(x); nothing)
+    return val!, val_and_jac!, n
+end
+
+@testset "Jacobian kept between steps (reuse_jac)" begin
+    @testset "same solutions, unbatched" begin
+        out = levenberg_marquardt(ros_vec, [-1.2, 1.0], Constant(1.0); maxiter=300, reuse_jac=true)
+        @test out.retcode == RETCODE_SUCCESS
+        @test out.u ≈ [1.0, 1.0] atol = 1e-6
+        out = levenberg_marquardt(x -> x .^ 2 .- 2, [1.0]; reuse_jac=true)
+        @test out.u[1] ≈ sqrt(2) atol = 1e-7
+        out = levenberg_marquardt(x -> [x[1]^2 + x[2]^2 - 4], [1.0, 0.5]; reuse_jac=true)
+        @test abs(out.f[1]) < 1e-6
+        # A least-squares minimum is stationary with the Jacobian of the returned point
+        rng = MersenneTwister(2)
+        t = collect(range(0, 3; length=8))
+        d = 2.0 .* exp.(-1.3 .* t) .+ 0.02 .* randn(rng, 8)
+        f(p) = p[1] .* exp.(-p[2] .* t) .- d
+        jf(p) = hcat(exp.(-p[2] .* t), -p[1] .* t .* exp.(-p[2] .* t))
+        val!, val_and_jac!, n = counted(f, jf)
+        out = levenberg_marquardt!(val!, val_and_jac!, zeros(8), zeros(8, 2), [1.0, 1.0];
+                                   reuse_jac=true)
+        ref = levenberg_marquardt((p, t, d) -> p[1] .* exp.(-p[2] .* t) .- d, [1.0, 1.0],
+                                  Constant(t), Constant(d))
+        @test out.retcode == RETCODE_SUCCESS
+        @test out.u ≈ ref.u rtol = 1e-6
+        J = jf(out.u)
+        @test norm(J' * f(out.u)) < 1e-6 * norm(J) * norm(f(out.u))
+    end
+
+    @testset "Jacobian evaluations" begin
+        # A linear residual: one Jacobian for a square system (the residual vanishes), two for
+        # least squares (the kept Jacobian's gradient vanishes after the first step: convergence
+        # is only declared with the Jacobian of the current point)
+        rng = MersenneTwister(1)
+        A = randn(rng, 6, 3)
+        b = randn(rng, 6)
+        val!, val_and_jac!, n = counted(x -> A * x .- b, x -> A)
+        out = levenberg_marquardt!(val!, val_and_jac!, zeros(6), zeros(6, 3), zeros(3);
+                                   reuse_jac=true, damping=1e-12)
+        @test out.retcode == RETCODE_SUCCESS
+        @test out.u ≈ A \ b atol = 1e-6
+        @test n[] == 2
+        A3 = A[1:3, :]
+        val!, val_and_jac!, n = counted(x -> A3 * x .- b[1:3], x -> A3)
+        out = levenberg_marquardt!(val!, val_and_jac!, zeros(3), zeros(3, 3), zeros(3);
+                                   reuse_jac=true, damping=1e-12)
+        @test out.u ≈ A3 \ b[1:3] atol = 1e-7
+        @test n[] == 1
+        # A mildly nonlinear system: fewer Jacobians than steps, the same root
+        g(x) = [x[1] + 0.1 * x[2]^2 - 1, x[2] + 0.1 * x[1]^2 - 2]
+        jg(x) = [1.0 0.2*x[2]; 0.2*x[1] 1.0]
+        val!, val_and_jac!, n = counted(g, jg)
+        reuse = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), zeros(2);
+                                     reuse_jac=true, abstol=1e-12)
+        nreuse = n[]
+        val!, val_and_jac!, n = counted(g, jg)
+        plain = levenberg_marquardt!(val!, val_and_jac!, zeros(2), zeros(2, 2), zeros(2);
+                                     abstol=1e-12)
+        @test reuse.u ≈ plain.u atol = 1e-10
+        @test nreuse < n[]
+        @test nreuse < reuse.iters
+    end
+
+    @testset "a Jacobian computed after every step reproduces the default iterates" begin
+        # (reuse_ratio = Inf: no step does as well as that, so the Jacobian of every new point is
+        # computed, as without reuse_jac)
+        rng = MersenneTwister(99)
+        B = 7
+        s = 0.5 .+ 2.5 .* rand(rng, B)
+        for bd in (1, 2)
+            X0 = ros_start(rng, B, bd)
+            base = solve_ros(bd, X0, s)
+            out = solve_ros(bd, X0, s; reuse_jac=true, reuse_ratio=Inf)
+            @test out.u == base.u
+            @test out.iters == base.iters
+            @test out.retcode == base.retcode
+            @test nonzeros(out.jac) == nonzeros(base.jac)
+        end
+    end
+
+    @testset "batched: every element alone == in the batch, batchdim=$bd" for bd in (1, 2)
+        rng = MersenneTwister(31337)
+        B = 9
+        s = 0.5 .+ 2.5 .* rand(rng, B)
+        X0 = ros_start(rng, B, bd)
+        full = solve_ros(bd, X0, s; reuse_jac=true)
+        @test all(==(RETCODE_SUCCESS), full.retcode)
+        @test all(isapprox.(full.u, 1.0; atol=1e-6))
+        for k in 1:B
+            alone = solve_ros(bd, sub_batch(X0, k:k, bd), s[k:k]; reuse_jac=true)
+            @test lane_of(alone.u, 1, bd) == lane_of(full.u, k, bd)
+            @test alone.iters[1] == full.iters[k]
+            @test alone.retcode[1] == full.retcode[k]
+        end
+    end
+
+    @testset "a rejected step with a kept Jacobian: new Jacobian, damping unchanged" begin
+        # f(x) = x - c: the first step is accepted (ρ = 1, λ ← λ0/3) and its Jacobian kept; the
+        # second trial is NaN. With reuse_jac the Jacobian is then computed at x and the third
+        # trial uses the same damping; without, the damping doubles
+        for (reuse, factor, njac) in ((true, 1, 2), (false, 2, 2))
+            r = run_instrumented(nothing, [0.0], [5.0]; mode=:res_once, K=2, bad=1,
+                                 reuse_jac=reuse)
+            @test r.out.retcode == RETCODE_SUCCESS
+            @test r.x[1] ≈ 5.0 atol = 1e-6
+            x1 = r.lg.trials[1][1]
+            @test lam_from_trial(x1, 5.0, r.lg.trials[3][1]) ≈ factor * 1e-3 / 3 rtol = 1e-6
+            @test r.lg.njac_at_trial[3] == njac
+        end
+        # (without reuse_jac the Jacobian is computed after the accepted step instead)
+        r = run_instrumented(nothing, [0.0], [5.0]; mode=:res_once, K=2, bad=1, reuse_jac=true)
+        @test r.lg.njac_at_trial[2] == 1
+    end
+
+    @testset "invalid combination" begin
+        @test_throws ErrorException levenberg_marquardt(x -> x .- 1, [0.0]; reuse_jac=true,
+                                                        trial_jac=true)
     end
 end
 

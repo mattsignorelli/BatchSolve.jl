@@ -1,7 +1,8 @@
 """
     levenberg_marquardt(f, x, contexts...; reltol, abstol, gradtol, maxiter, autodiff, prep,
                         batchdim, solver, verbose, damping, damping_min, damping_max,
-                        accept_ratio, diagmin, diagmax, lower, upper, maxstep, trial_jac)
+                        accept_ratio, diagmin, diagmax, lower, upper, maxstep, trial_jac,
+                        reuse_jac, reuse_ratio)
 
 Minimizes `‖f(x, contexts...)‖²` (finds roots of `f(x, contexts...) = 0` when a root exists)
 using the Levenberg–Marquardt method. Unlike [`newton`](@ref), the residual may have a
@@ -62,12 +63,21 @@ solver.
   of a wasted Jacobian for every rejected one and of a second Jacobian buffer: use it when the
   residual costs about as much as the residual with the Jacobian (e.g. when both come from
   one differentiated calculation). Default `false`.
+- `reuse_jac`: If `true`, the Jacobian is kept after an accepted step whose gain ratio (actual
+  over predicted reduction of `‖f‖²`) is at least `reuse_ratio`, and the next steps are taken
+  with it; only the residual is evaluated at a trial point. It is computed anew at the new point
+  after a step that did worse than that, and at the current point when a step taken with a kept
+  Jacobian is rejected (the damping is then left unchanged), is small (`reltol`), or when the
+  kept Jacobian's gradient meets `gradtol`; so convergence is only declared with the Jacobian of
+  the current point. A pass that only computes the Jacobian counts as an iteration. Use it when
+  the Jacobian costs several residuals. Cannot be combined with `trial_jac`. Default `false`.
+- `reuse_ratio`: The gain ratio below which a kept Jacobian is computed anew; default `0.9`.
 
 # Returns
 A `NamedTuple` with fields:
 - `u`: Solution array (same object as `x`, mutated in-place).
 - `f`: Final residual (same object as `y`, mutated in-place).
-- `jac`: Final Jacobian.
+- `jac`: Final Jacobian (with `reuse_jac`, possibly that of an earlier point).
 - `retcode`: `RETCODE_SUCCESS`, `RETCODE_FAILURE` (non-finite residual/Jacobian at the current
   point, or steps still being rejected with the damping already at `damping_max`), or
   `RETCODE_MAXITER`, per batch element (scalar when `batchdim=nothing`). `RETCODE_SUCCESS`
@@ -100,6 +110,8 @@ function levenberg_marquardt(
   upper=nothing,
   maxstep=nothing,
   trial_jac=false,
+  reuse_jac=false,
+  reuse_ratio=0.9,
 )
     fc = DI.fix_tail(f, map(DI.unwrap, contexts)...)
     y = fc(x)
@@ -117,7 +129,7 @@ function levenberg_marquardt(
     return levenberg_marquardt!(f!, y, copy(x), contexts...;
       reltol, abstol, gradtol, maxiter, autodiff, prep, batchdim, solver, verbose,
       damping, damping_min, damping_max, accept_ratio, diagmin, diagmax,
-      lower, upper, maxstep, trial_jac)
+      lower, upper, maxstep, trial_jac, reuse_jac, reuse_ratio)
 end
 
 """
@@ -168,6 +180,8 @@ function levenberg_marquardt!(
   upper=nothing,
   maxstep=nothing,
   trial_jac=false,
+  reuse_jac=false,
+  reuse_ratio=0.9,
 ) where {Y,X,T}
   if !isnothing(batchdim) && !(autodiff isa AutoBatch)
     autodiff = AutoBatch(autodiff; batchdim=batchdim)
@@ -192,7 +206,7 @@ function levenberg_marquardt!(
     return levenberg_marquardt!(val!, val_and_jac!, y, jac, x, contexts...;
       reltol, abstol, gradtol, maxiter, batchdim, solver, dx, verbose,
       damping, damping_min, damping_max, accept_ratio, diagmin, diagmax,
-      lower, upper, maxstep, trial_jac)
+      lower, upper, maxstep, trial_jac, reuse_jac, reuse_ratio)
   end
 end
 
@@ -250,6 +264,13 @@ actually taken, `‖y‖² - ‖y + J dx‖²` (equal to `dxᵀ(λ D dx - g)` fo
 With `trial_jac`, step 3 evaluates residual and Jacobian at the trial point into second
 buffers, a step is only accepted if both are finite, and step 5 copies them (so there is no
 re-evaluation and no rollback).
+With `reuse_jac`, step 4 keeps the Jacobian where the step was accepted with `ρ ≥ reuse_ratio`
+and marks the others, as well as the rejected and the small steps taken with a kept Jacobian,
+for a new evaluation of residual and Jacobian at the current `x` (step 7; no rollback: a
+non-finite Jacobian there is a failure in step 1). Step 1 only declares convergence by the
+gradient with the Jacobian of the current point: a problem whose kept Jacobian meets `gradtol`
+takes no step and gets the new Jacobian. A rejected step with a kept Jacobian leaves λ and ν
+unchanged.
 
 For `batchdim=nothing` the same code runs with a single "lane", and `JᵀJ` is formed with `mul!`.
 Sparse Jacobians are only supported together with `batchdim`.
@@ -257,13 +278,15 @@ Sparse Jacobians are only supported together with `batchdim`.
 # Returns
 Same `NamedTuple` as [`levenberg_marquardt`](@ref).
 """
+# (not specialized on the functions, contexts and bounds, which are only passed on or copied:
+# compiling this loop takes seconds, and it would be compiled again for every function)
 function levenberg_marquardt!(
-  val!::Function,
-  val_and_jac!::Function,
+  @nospecialize(val!::Function),
+  @nospecialize(val_and_jac!::Function),
   y,
   jac,
   x,
-  contexts::Vararg{DI.Context};
+  @nospecialize(contexts::Vararg{DI.Context});
   reltol=sqrt(eps(eltype(x))),
   abstol=sqrt(eps(eltype(y))),
   gradtol=sqrt(eps(eltype(y))),
@@ -280,16 +303,21 @@ function levenberg_marquardt!(
   accept_ratio=1e-4,
   diagmin=1e-6,
   diagmax=1e16,
-  lower=nothing,
-  upper=nothing,
-  maxstep=nothing,
+  @nospecialize(lower=nothing),
+  @nospecialize(upper=nothing),
+  @nospecialize(maxstep=nothing),
   trial_jac=false,
+  reuse_jac=false,
+  reuse_ratio=0.9,
 ) where {T}
   # ── Setup ────────────────────────────────────────────────────────────────────────────────
   if !isnothing(batchdim) && !(batchdim in (1, 2))
     error("Invalid batchdim (must be either 1, 2, or nothing)")
   end
   batched = !isnothing(batchdim)
+  if reuse_jac && trial_jac
+    error("levenberg_marquardt: `reuse_jac` and `trial_jac` cannot be combined.")
+  end
   if !batched && jac isa SparseArrays.AbstractSparseMatrix
     error("levenberg_marquardt: a sparse Jacobian is only supported together with `batchdim`.")
   end
@@ -305,6 +333,7 @@ function levenberg_marquardt!(
   gradtol = FT(gradtol)
   λmin, λmax = FT(damping_min), FT(damping_max)
   ρmin = FT(accept_ratio)
+  ρreuse = FT(reuse_ratio)
   dmin, dmax = FT(diagmin), FT(diagmax)
 
   # Layout bookkeeping. Unbatched problems are treated as a batch of one with batchdim = 2.
@@ -362,6 +391,13 @@ function levenberg_marquardt!(
   fill!(ν, twoT)
   λv = reshape(λ, lane3)
   rollback = similar(x, Bool, lane_shape)
+  # The Jacobian is that of the current x (always, unless reuse_jac), was so before the step, and
+  # is to be computed anew at x (reuse_jac)
+  fresh = similar(x, Bool, lane_shape)
+  fill!(fresh, true)
+  wasfresh = similar(x, Bool, lane_shape)
+  needj = similar(x, Bool, lane_shape)
+  fill!(needj, false)
 
   # Bounds and step limit (arrays of the shape of x), and what they need
   bounded = !isnothing(lower) || !isnothing(upper)
@@ -383,9 +419,9 @@ function levenberg_marquardt!(
   step .= isnothing(maxstep) ? FT(Inf) : maxstep
   step2 = as2(step)
   ylin = limited ? similar(S, bd == 1 ? (m, B, 1) : (m, 1, B)) : nothing
-  # Residual and Jacobian at the trial point
-  jact = trial_jac ? similar(jac) : nothing
-  Jtv = trial_jac ? reshape(batched ? nonzeros(jact) : jact, J_shape) : nothing
+  # Residual and Jacobian at the trial point (or, with reuse_jac, at x for some problems)
+  jact = trial_jac || reuse_jac ? similar(jac) : nothing
+  Jtv = trial_jac || reuse_jac ? reshape(batched ? nonzeros(jact) : jact, J_shape) : nothing
 
   if verbose
     batched && println("Batched-LM: printed norms are for entire batch")
@@ -418,7 +454,10 @@ function levenberg_marquardt!(
     end
     grad_ok = all((abs.(g2) .<= gradtol .* sqrt.(Dsq2) .* sqrt.(cost)) .| .!free2; dims=od)
     active = iters .== -1
-    conv = @. active & finite & ((cost < abstol2) | grad_ok)
+    # (the gradient of a kept Jacobian is not the gradient here: hold such a problem, step 4 then
+    # computes its Jacobian anew)
+    conv = @. active & finite & ((cost < abstol2) | (grad_ok & fresh))
+    hold = @. active & finite & grad_ok & !conv
     fail = @. active & !finite
     @. retcode = ifelse(fail, RETCODE_FAILURE, ifelse(conv, RETCODE_SUCCESS, retcode))
     @. iters = ifelse(conv | fail, iter - 1, iters)
@@ -460,7 +499,7 @@ function levenberg_marquardt!(
     # ── 3. Trial point and gain ratio ──────────────────────────────────────────────────────
     # Only step where the solve produced a finite dx; elsewhere evaluate at the current x
     # (which yields ρ = 0 → rejection and a larger λ).
-    use = active .& all(isfinite, dx2; dims=od)
+    use = active .& .!hold .& all(isfinite, dx2; dims=od)
     if limited
       # Shorten the step as a whole to the step limit, clamp the trial point to the bounds, and
       # continue with the step actually taken (zero where there is none)
@@ -472,7 +511,7 @@ function levenberg_marquardt!(
     end
     if trial_jac
       val_and_jac!(yt, jact, xt, contexts...)
-    else
+    elseif !reuse_jac || any(use)
       val!(yt, xt, contexts...)
     end
     costt = sum(abs2, yt2; dims=od)
@@ -491,7 +530,15 @@ function levenberg_marquardt!(
     # ── 4. Accept, then verify the new point ───────────────────────────────────────────────
     copyto!(xs, x)                                   # saved so unusable steps can be undone
     fill!(rollback, false)
-    if trial_jac
+    copyto!(wasfresh, fresh)
+    if reuse_jac
+      # The Jacobian is kept where the step did about as well as it predicted, and computed anew
+      # (in step 7) where it did worse, and where a step with a kept Jacobian was rejected
+      @. x2 = ifelse(accept, xt2, x2)
+      @. y2 = ifelse(accept, yt2, y2)
+      @. needj = active & ifelse(accept, ρ < ρreuse, !fresh)
+      @. fresh = fresh & !accept
+    elseif trial_jac
       # Residual and Jacobian of the trial point are already there: a step is only accepted if
       # both are finite, and takes them
       jokt = reshape(all(isfinite, Jtv; dims=jdims), lane_shape)
@@ -522,11 +569,13 @@ function levenberg_marquardt!(
     if trial_jac
       @. trial_ok = trial_ok & jokt                  # (and its Jacobian)
     end
-    atmax = @. active & !accept & (λ >= λmax)        # rejected although damping was already maximal
+    # (a rejected step with a kept Jacobian leaves the damping as it is: the Jacobian was wrong)
+    atmax = @. active & !accept & wasfresh & (λ >= λmax) # rejected although damping was maximal
     @. λ = ifelse(active,
-      clamp(ifelse(accept, λ * max(thirdT, oneT - (2ρ - oneT)^3), λ * ν), λmin, λmax),
+      clamp(ifelse(accept, λ * max(thirdT, oneT - (2ρ - oneT)^3), ifelse(wasfresh, λ * ν, λ)),
+            λmin, λmax),
       λ)
-    @. ν = ifelse(active, ifelse(accept, twoT, min(twoT * ν, νmax)), ν)
+    @. ν = ifelse(active, ifelse(accept, twoT, ifelse(wasfresh, min(twoT * ν, νmax), ν)), ν)
 
     # ── 6. Step-size convergence / stalling ────────────────────────────────────────────────
     # A tiny step only counts as convergence if it was actually evaluated: a step that is tiny
@@ -534,9 +583,23 @@ function levenberg_marquardt!(
     dxn = sum(abs2, dx2; dims=od)
     xn = sum(abs2, x2; dims=od)
     small = @. active & trial_ok & !rollback & (dxn <= (reltol * (sqrt(xn) + reltol))^2)
+    @. needj = needj | (small & !wasfresh)            # (a small step with a kept Jacobian)
+    @. small = small & wasfresh
     stalled = @. atmax & !small
     @. retcode = ifelse(small, RETCODE_SUCCESS, ifelse(stalled, RETCODE_FAILURE, retcode))
     @. iters = ifelse(small | stalled, iter, iters)
+
+    # ── 7. Jacobians computed anew (reuse_jac) ─────────────────────────────────────────────
+    if reuse_jac
+      @. needj = needj & (iters == -1)
+      if any(needj)
+        val_and_jac!(yt, jact, x, contexts...)
+        nj3 = reshape(needj, lane3)
+        @. Jv = ifelse(nj3, Jtv, Jv)
+        @. y2 = ifelse(needj, yt2, y2)
+        @. fresh = fresh | needj
+      end
+    end
 
     if verbose
       @printf("%-11d %-16.6e %-16.6e %-16.6e\n", iter, sqrt(sum(cost)), norm(dx), maximum(λ))
