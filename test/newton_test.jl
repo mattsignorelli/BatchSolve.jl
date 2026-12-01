@@ -694,3 +694,26 @@ end
     out = newton!(g!, zeros(6), copy(xb); batchdim=1, initial=(copy(sol0.f), copy(sol0.jac)))
     @test out.u == base.u && out.iters == base.iters && all(out.retcode .== RETCODE_SUCCESS)
 end
+
+@testset "Convergence at round-off (stalltol)" begin
+    # In Float32 the residual of x^2 - c cannot reach abstol = 1e-13: Newton stops where the
+    # residual no longer decreases and returns the iterate with the smaller residual. Without
+    # the rule (stalltol = 0) it runs to maxiter
+    f!(y, x) = (y .= x.^2 .- 2f0; y)
+    sol = newton!(f!, zeros(Float32, 1), [1f0]; abstol=1e-13, reltol=0)
+    @test sol.retcode == RETCODE_SUCCESS && sol.iters < 10
+    @test abs(sol.u[1] - sqrt(2f0)) <= eps(sqrt(2f0))
+    @test sol.f[1] == sol.u[1]^2 - 2f0
+    sol0 = newton!(f!, zeros(Float32, 1), [1f0]; abstol=1e-13, reltol=0, stalltol=0)
+    @test sol0.retcode == RETCODE_MAXITER
+    # Batched: each lane stops at its own round-off
+    p = Float32.(range(2, 5; length=6))
+    g!(y, x) = (y .= x.^2 .- p; y)
+    solb = newton!(g!, zeros(Float32, 6), ones(Float32, 6); batchdim=1, abstol=1e-13, reltol=0)
+    @test all(solb.retcode .== RETCODE_SUCCESS) && all(solb.iters .< 10)
+    @test all(abs.(solb.u .- sqrt.(p)) .<= eps.(sqrt.(p)))
+    @test solb.f == solb.u.^2 .- p
+    solb0 = newton!(g!, zeros(Float32, 6), ones(Float32, 6); batchdim=1, abstol=1e-13, reltol=0,
+                    stalltol=0)
+    @test count(solb0.retcode .== RETCODE_MAXITER) == count(!iszero, solb.f)
+end
